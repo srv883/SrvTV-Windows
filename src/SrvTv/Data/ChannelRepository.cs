@@ -853,13 +853,30 @@ public sealed class ChannelRepository
     }
 
     private bool TryGetFreshPanelRoute(Channel channel, out string url)
+        => TryGetFreshPanelRoute(channel, out url, out _);
+
+    private bool TryGetFreshPanelRoute(Channel channel, out string url, out string? fallbackName)
     {
+        fallbackName = null;
         var key = PanelNameKey(channel.Name, channel.TvgName, channel.TvgId);
         if (key != null)
         {
             lock (_panelRoutesLock)
             {
                 if (_panelRoutesByKey.TryGetValue(key, out url!)) return true;
+                var fallbackKey = key switch
+                {
+                    "star_sports_1" => "star_sports_1_hindi",
+                    "star_sports_2" => "star_sports_2_dl",
+                    _ => null,
+                };
+                if (fallbackKey != null && _panelRoutesByKey.TryGetValue(fallbackKey, out url!))
+                {
+                    fallbackName = fallbackKey == "star_sports_1_hindi"
+                        ? "Star Sports 1 Hindi (available feed)"
+                        : "Star Sports 2 DL (available feed)";
+                    return true;
+                }
             }
         }
         url = "";
@@ -872,6 +889,20 @@ public sealed class ChannelRepository
         {
             if (string.IsNullOrWhiteSpace(name)) continue;
             var compact = NonAlphaNumeric.Replace(name.ToLowerInvariant(), "");
+            if (compact.StartsWith("starsports1hindi", StringComparison.Ordinal))
+                return "star_sports_1_hindi";
+            if (compact.StartsWith("starsports2dl", StringComparison.Ordinal))
+                return "star_sports_2_dl";
+            if (compact.StartsWith("starsports1", StringComparison.Ordinal)
+                && !compact.StartsWith("starsports1hindi", StringComparison.Ordinal)
+                && !compact.StartsWith("starsports1tamil", StringComparison.Ordinal)
+                && !compact.StartsWith("starsports1telugu", StringComparison.Ordinal)
+                && !compact.StartsWith("starsports1kannada", StringComparison.Ordinal))
+                return "star_sports_1";
+            if (compact.StartsWith("starsports2", StringComparison.Ordinal)
+                && !compact.StartsWith("starsports2telugu", StringComparison.Ordinal)
+                && !compact.StartsWith("starsports2tamil", StringComparison.Ordinal))
+                return "star_sports_2";
             if ((compact.Contains("starsports") || compact.Contains("starselect"))
                 && compact.Contains("select1")) return "star_select_1";
             if ((compact.Contains("starsports") || compact.Contains("starselect"))
@@ -964,25 +995,25 @@ public sealed class ChannelRepository
     {
         try
         {
-            using var resp = await PhoneRoutesHttp.GetAsync(PhoneProxyBase + "/api/channels").ConfigureAwait(false);
+            using var resp = await PhoneRoutesHttp.GetAsync(PhoneProxyBase + "/api/panel-routes").ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return new List<Channel>();
             await using var stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
             using var doc = await JsonDocument.ParseAsync(stream).ConfigureAwait(false);
-            if (!doc.RootElement.TryGetProperty("channels", out var channels)
-                || channels.ValueKind != JsonValueKind.Array) return new List<Channel>();
+            if (!doc.RootElement.TryGetProperty("fresh", out var fresh)
+                || fresh.ValueKind != JsonValueKind.True
+                || !doc.RootElement.TryGetProperty("routes", out var routesElement)
+                || routesElement.ValueKind != JsonValueKind.Array) return new List<Channel>();
 
             var routes = new List<Channel>();
-            foreach (var item in channels.EnumerateArray())
+            foreach (var item in routesElement.EnumerateArray())
             {
                 if (!item.TryGetProperty("name", out var nameElement)
-                    || !item.TryGetProperty("src", out var srcElement)) continue;
+                    || !item.TryGetProperty("route", out var routeElement)) continue;
                 var name = nameElement.GetString() ?? "";
-                var src = srcElement.GetString() ?? "";
-                if (PanelNameKey(name) == null || !src.StartsWith("/tv/", StringComparison.Ordinal)) continue;
-                var routeMatch = System.Text.RegularExpressions.Regex.Match(
-                    src, @"^/tv/([a-z0-9]+)/index\.m3u8$");
-                if (!routeMatch.Success) continue;
-                var panelUrl = PanelBase + "/play/" + routeMatch.Groups[1].Value + "/index.m3u8";
+                var route = routeElement.GetString() ?? "";
+                if (PanelNameKey(name) == null
+                    || !System.Text.RegularExpressions.Regex.IsMatch(route, @"^[a-z0-9]{2,8}$")) continue;
+                var panelUrl = PanelBase + "/play/" + route + "/index.m3u8";
                 routes.Add(new Channel
                 {
                     Name = name,
@@ -1047,8 +1078,8 @@ public sealed class ChannelRepository
     private Channel WithOverrides(Channel ch)
     {
         if (NameOverrides.TryGetValue(ch.Url, out var name)) ch = ch.With(name: name);
-        if (TryGetFreshPanelRoute(ch, out var liveRoute))
-            return ch.With(url: liveRoute, streamFormat: StreamFormat.HLS);
+        if (TryGetFreshPanelRoute(ch, out var liveRoute, out var fallbackName))
+            return ch.With(name: fallbackName ?? ch.Name, url: liveRoute, streamFormat: StreamFormat.HLS);
         var url = FindUrlOverride(ch.Url);
         if (url != null)
             ch = ch.With(url: url,
