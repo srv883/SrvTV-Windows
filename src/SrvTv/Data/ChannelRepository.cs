@@ -25,6 +25,8 @@ public sealed class ChannelRepository
     private readonly object _dataLock = new();
     private List<Category> _categories = new();
     private readonly List<Playlist> _playlists = new();
+    private readonly object _panelRoutesLock = new();
+    private Dictionary<string, string> _panelRoutesByKey = new(StringComparer.Ordinal);
     private readonly HashSet<string> _favorites = new();
     private readonly Dictionary<string, long> _watchTimes = new();
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
@@ -111,6 +113,7 @@ public sealed class ChannelRepository
     // mints, so this machine never talks to 103.151.60.162 directly.
     private const string PhoneProxyBase = "http://100.73.53.88:8787";
     private static readonly HttpClient PhoneHttp = new() { Timeout = TimeSpan.FromSeconds(12) };
+    private static readonly HttpClient PhoneRoutesHttp = new() { Timeout = TimeSpan.FromSeconds(35) };
 
     // The premium panel feeds the user watches most. Their tvg-ids are the
     // panel's own ids, stable across token/url churn, so both the favorites
@@ -131,14 +134,6 @@ public sealed class ChannelRepository
     // finite moov-at-end recordings, not live.
     private static readonly Dictionary<string, string> UrlOverrides = new()
     {
-        ["http://103.185.24.134:3001/SonyTenSports1/index.m3u8"] =
-            "http://103.151.60.162:2122/play/bz8n/index.m3u8?token=",
-        ["http://103.151.60.162:2122/play/a01b/index.m3u8?hls"] =
-            "http://103.151.60.162:2122/play/bbym/index.m3u8?token=",
-        ["http://103.151.60.162:2122/play/a028/index.m3u8?hls"] =
-            "http://103.151.60.162:2122/play/b1au/index.m3u8?token=",
-        ["https://r2.amml.in/sony-ten-3-hd/live.m3u8"] =
-            "http://103.151.60.162:2122/play/b22h/index.m3u8?token=",
         ["https://cloudplay-sonyliv.pages.dev/max2.m3u8"] =
             "http://107.167.16.138/sonymax2/index.m3u8?token=test",
         ["https://cloudplay-sonyliv.pages.dev/pal.m3u8"] =
@@ -150,31 +145,12 @@ public sealed class ChannelRepository
         ["http://85.117.61.84/setanta2/index.m3u8"] = SetantaWorkingUrl,
         ["http://sewv654wfcsdwfi87fwvgbngh.siauliairsavlt.pw/iptv/8P7MBSH7RRPL53/20074/index.m3u8"] =
             SetantaWorkingUrl,
-        // Dead premium public-list routes -> matching panel feeds. The
-        // NameRoutes below refine Select 1 vs 2 where one URL is shared.
-        ["https://vg162.adcdsd123321.shop/7.m3u8"] =
-            "http://103.151.60.162:2122/play/bob4/index.m3u8?token=",
-        ["http://116.90.120.149:8000/play/a11x/index.m3u8"] =
-            "http://103.151.60.162:2122/play/b77z/index.m3u8?token=",
-        ["http://tvsen7.aynascope.net/ssport2hd/index.m3u8"] =
-            "http://103.151.60.162:2122/play/bi9k/index.m3u8?token=",
     };
 
-    // Name-level routing: a feed refresh can repoint a channel to a new dead
-    // URL, so pin the known-live panel feed by brand. Ids (and favorites)
-    // stay untouched. Mirrors the Android/web PREFERRED_ROUTES tables.
-    private static readonly (System.Text.RegularExpressions.Regex Pattern, string Url)[] NameRoutes =
-    {
-        (new System.Text.RegularExpressions.Regex(@"bein\s+sports?\s*1\b(?!\s*turk)",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase),
-            "http://103.151.60.162:2122/play/bob4/index.m3u8?token="),
-        (new System.Text.RegularExpressions.Regex(@"star\s+sports?\s+select\s+1",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase),
-            "http://103.151.60.162:2122/play/b77z/index.m3u8?token="),
-        (new System.Text.RegularExpressions.Regex(@"star\s+sports?\s+select\s+2",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase),
-            "http://103.151.60.162:2122/play/bi9k/index.m3u8?token="),
-    };
+    // Panel route IDs can change while channel names remain stable. Read the
+    // current routes from the authenticated playlist instead of pinning IDs.
+    private static readonly System.Text.RegularExpressions.Regex NonAlphaNumeric =
+        new("[^a-z0-9]", System.Text.RegularExpressions.RegexOptions.Compiled);
 
     // These feeds use different display names for the same Sony Ten channel.
     // Keep their panel entries in the failure plan so every platform can move
@@ -608,7 +584,11 @@ public sealed class ChannelRepository
         if (!string.IsNullOrWhiteSpace(token))
         {
             var first = await FetchPanelPlaylistAsync(token).ConfigureAwait(false);
-            if (first.Count > 0) return WithPanelFallback(first, token);
+            if (first.Count > 0)
+            {
+                RememberPanelRoutes(first);
+                return WithPanelFallback(first, token);
+            }
             // A stale/blocked token answers 403; drop it and mint a fresh one.
             _prefs.PutString("panel_token", "");
             _prefs.PutLong("panel_token_at", 0L);
@@ -617,7 +597,11 @@ public sealed class ChannelRepository
             if (!string.IsNullOrWhiteSpace(retry))
             {
                 var second = await FetchPanelPlaylistAsync(retry).ConfigureAwait(false);
-                if (second.Count > 0) return WithPanelFallback(second, retry);
+                if (second.Count > 0)
+                {
+                    RememberPanelRoutes(second);
+                    return WithPanelFallback(second, retry);
+                }
             }
         }
         // Direct panel unreachable (the carrier blocks its address here):
@@ -647,18 +631,23 @@ public sealed class ChannelRepository
         return result;
     }
 
-    // Mint a token through the phone proxy (so it is bound to the phone's
-    // IP), then wrap each panel URL so the phone fetches the stream for us.
+    // Read current panel IDs from the phone's live channel API, then keep the
+    // bundled stable channel IDs while proxying those routes through the phone.
     private async Task<List<Channel>> LoadPanelViaPhoneAsync()
     {
+        var currentRoutes = await FetchPhonePanelRoutesAsync().ConfigureAwait(false);
+        if (currentRoutes.Count > 0) RememberPanelRoutes(currentRoutes);
         var token = await FetchPhonePanelTokenAsync().ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(token)) return new List<Channel>();
-        _prefs.PutLong("panel_phone_token_at", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        _prefs.Apply();
-        // Ids stay derived from the original panel URLs, so favorites hold.
-        return LoadPanelFallback(token)
-            .Select(c => c.With(url: PhoneProxyBase + "/p?u=" + Uri.EscapeDataString(c.Url)))
-            .ToList();
+        if (!string.IsNullOrWhiteSpace(token))
+        {
+            _prefs.PutLong("panel_phone_token_at", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            _prefs.Apply();
+        }
+        if (currentRoutes.Count == 0 && string.IsNullOrWhiteSpace(token)) return new List<Channel>();
+        // Keep the app's bundled channel IDs stable while routing those names
+        // through the phone's token-aware stream proxy.
+        var fallbackToken = string.IsNullOrWhiteSpace(token) ? _prefs.GetString("panel_phone_token", "") : token;
+        return LoadPanelFallback(fallbackToken).Select(PhoneProxyPanelChannel).ToList();
     }
 
     private static async Task<string?> FetchPhonePanelTokenAsync()
@@ -693,6 +682,7 @@ public sealed class ChannelRepository
         while (!ct.IsCancellationRequested)
         {
             try { await EnsurePanelTokenFreshAsync().ConfigureAwait(false); } catch { }
+            try { await RefreshPanelRoutesAsync(ct).ConfigureAwait(false); } catch { }
             try { await Task.Delay(TimeSpan.FromMinutes(10), ct).ConfigureAwait(false); }
             catch { return; }
         }
@@ -813,6 +803,115 @@ public sealed class ChannelRepository
     private static bool IsDirectPanelChannel(Channel ch)
         => ch.Url.StartsWith(PanelBase + "/play/", StringComparison.Ordinal);
 
+    private async Task RefreshPanelRoutesAsync(CancellationToken ct)
+    {
+        var directToken = await PanelTokenAsync().ConfigureAwait(false);
+        var live = string.IsNullOrWhiteSpace(directToken)
+            ? new List<Channel>()
+            : await FetchPanelPlaylistAsync(directToken).ConfigureAwait(false);
+        var viaPhone = false;
+        if (live.Count == 0)
+        {
+            live = await FetchPhonePanelRoutesAsync().ConfigureAwait(false);
+            if (live.Count == 0) return;
+            viaPhone = true;
+        }
+
+        if (ct.IsCancellationRequested) return;
+        RememberPanelRoutes(live);
+        var changed = 0;
+        lock (_dataLock)
+        {
+            for (var i = 0; i < _channels.Count; i++)
+            {
+                var current = _channels[i];
+                var routed = ApplyWorkingLink(WithOverrides(current));
+                if (routed.Url == current.Url) continue;
+                _channels[i] = routed;
+                changed++;
+            }
+        }
+        if (changed > 0)
+        {
+            CacheChannels(updateTimestamp: false);
+            Log.Write($"panel routes refreshed from {(viaPhone ? "phone proxy" : "live playlist")}; rewrote {changed} urls");
+        }
+    }
+
+    private void RememberPanelRoutes(IEnumerable<Channel> channels)
+    {
+        var routes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var channel in channels)
+        {
+            var key = PanelNameKey(channel.Name, channel.TvgName, channel.TvgId);
+            if (key == null || !IsPanelRouteUrl(channel.Url)) continue;
+            // Prefer an HD-labelled entry if the panel exposes duplicates.
+            if (!routes.ContainsKey(key) || channel.IsHD) routes[key] = channel.Url;
+        }
+        if (routes.Count == 0) return;
+        lock (_panelRoutesLock) _panelRoutesByKey = routes;
+    }
+
+    private bool TryGetFreshPanelRoute(Channel channel, out string url)
+    {
+        var key = PanelNameKey(channel.Name, channel.TvgName, channel.TvgId);
+        if (key != null)
+        {
+            lock (_panelRoutesLock)
+            {
+                if (_panelRoutesByKey.TryGetValue(key, out url!)) return true;
+            }
+        }
+        url = "";
+        return false;
+    }
+
+    private static string? PanelNameKey(params string?[] names)
+    {
+        foreach (var name in names)
+        {
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            var compact = NonAlphaNumeric.Replace(name.ToLowerInvariant(), "");
+            if ((compact.Contains("starsports") || compact.Contains("starselect"))
+                && compact.Contains("select1")) return "star_select_1";
+            if ((compact.Contains("starsports") || compact.Contains("starselect"))
+                && compact.Contains("select2")) return "star_select_2";
+            if (compact.Contains("beinsports1") || compact == "bein1") return "bein_1";
+
+            var sonyName = compact.Contains("sony");
+            if ((sonyName || compact.StartsWith("ten", StringComparison.Ordinal))
+                && (compact.Contains("ten1") || compact.Contains("sports1"))) return "sony_ten_1";
+            if ((sonyName || compact.StartsWith("ten", StringComparison.Ordinal))
+                && (compact.Contains("ten2") || compact.Contains("sports2"))) return "sony_ten_2";
+            if ((sonyName || compact.StartsWith("ten", StringComparison.Ordinal))
+                && (compact.Contains("ten3") || compact.Contains("sports3"))) return "sony_ten_3";
+            if ((sonyName || compact.StartsWith("ten", StringComparison.Ordinal))
+                && (compact.Contains("ten5") || compact.Contains("sports5"))) return "sony_ten_5";
+        }
+        return null;
+    }
+
+    private static bool TryGetPanelStreamUrl(string url, out string panelUrl)
+    {
+        panelUrl = url;
+        var proxyPrefix = PhoneProxyBase + "/p?u=";
+        if (url.StartsWith(proxyPrefix, StringComparison.Ordinal))
+        {
+            try { panelUrl = Uri.UnescapeDataString(url[proxyPrefix.Length..]); }
+            catch { return false; }
+        }
+        return panelUrl.StartsWith(PanelBase + "/play/", StringComparison.Ordinal);
+    }
+
+    private static bool IsPanelRouteUrl(string url)
+        => TryGetPanelStreamUrl(url, out _);
+
+    private static Channel PhoneProxyPanelChannel(Channel channel)
+    {
+        if (!TryGetPanelStreamUrl(channel.Url, out var panelUrl)) return channel;
+        return channel.With(url: PhoneProxyBase + "/p?u=" + Uri.EscapeDataString(panelUrl));
+    }
+
     private static string RenewDirectPanelUrl(string url, string token)
     {
         if (!url.StartsWith(PanelBase + "/play/", StringComparison.Ordinal)) return url;
@@ -861,6 +960,45 @@ public sealed class ChannelRepository
         return new List<Channel>();
     }
 
+    private static async Task<List<Channel>> FetchPhonePanelRoutesAsync()
+    {
+        try
+        {
+            using var resp = await PhoneRoutesHttp.GetAsync(PhoneProxyBase + "/api/channels").ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return new List<Channel>();
+            await using var stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            using var doc = await JsonDocument.ParseAsync(stream).ConfigureAwait(false);
+            if (!doc.RootElement.TryGetProperty("channels", out var channels)
+                || channels.ValueKind != JsonValueKind.Array) return new List<Channel>();
+
+            var routes = new List<Channel>();
+            foreach (var item in channels.EnumerateArray())
+            {
+                if (!item.TryGetProperty("name", out var nameElement)
+                    || !item.TryGetProperty("src", out var srcElement)) continue;
+                var name = nameElement.GetString() ?? "";
+                var src = srcElement.GetString() ?? "";
+                if (PanelNameKey(name) == null || !src.StartsWith("/tv/", StringComparison.Ordinal)) continue;
+                var routeMatch = System.Text.RegularExpressions.Regex.Match(
+                    src, @"^/tv/([a-z0-9]+)/index\.m3u8$");
+                if (!routeMatch.Success) continue;
+                var panelUrl = PanelBase + "/play/" + routeMatch.Groups[1].Value + "/index.m3u8";
+                routes.Add(new Channel
+                {
+                    Name = name,
+                    TvgName = name,
+                    Url = PhoneProxyBase + "/p?u=" + Uri.EscapeDataString(panelUrl),
+                    IsHD = name.Contains("HD", StringComparison.OrdinalIgnoreCase)
+                        || name.Contains("720p", StringComparison.OrdinalIgnoreCase)
+                        || name.Contains("1080p", StringComparison.OrdinalIgnoreCase),
+                    StreamFormat = StreamFormat.HLS,
+                });
+            }
+            return routes;
+        }
+        catch { return new List<Channel>(); }
+    }
+
     public async Task RefreshPlaylistAsync(string playlistId)
     {
         await Task.Run(async () =>
@@ -906,21 +1044,15 @@ public sealed class ChannelRepository
         return url != null ? ch.With(url: url) : ch;
     }
 
-    private static Channel WithOverrides(Channel ch)
+    private Channel WithOverrides(Channel ch)
     {
         if (NameOverrides.TryGetValue(ch.Url, out var name)) ch = ch.With(name: name);
+        if (TryGetFreshPanelRoute(ch, out var liveRoute))
+            return ch.With(url: liveRoute, streamFormat: StreamFormat.HLS);
         var url = FindUrlOverride(ch.Url);
         if (url != null)
             ch = ch.With(url: url,
                 streamFormat: url.Contains("workers.dev") ? StreamFormat.MP4 : ch.StreamFormat);
-        // Name routing runs last so it also covers refreshed URLs we have not
-        // seen before. Never send Select 1 / Select 2 to Star Sports 2 DL.
-        foreach (var (pattern, route) in NameRoutes)
-        {
-            if (!pattern.IsMatch(ch.Name) || ch.Url == route) continue;
-            ch = ch.With(url: route, streamFormat: StreamFormat.HLS);
-            break;
-        }
         return ch;
     }
 
@@ -986,7 +1118,13 @@ public sealed class ChannelRepository
         _workingLinks.TryGetValue(ch.Id, out var link);
         if (link == null) _workingLinksByKey.TryGetValue(key, out link);
         var url = link?.Url;
-        if (string.IsNullOrWhiteSpace(url)) return ch;
+        var hasFreshPanelRoute = TryGetFreshPanelRoute(ch, out var freshPanelRoute);
+        if (string.IsNullOrWhiteSpace(url))
+            return hasFreshPanelRoute && ch.Url != freshPanelRoute
+                ? ch.With(url: freshPanelRoute, streamFormat: StreamFormat.HLS)
+                : ch;
+        if (hasFreshPanelRoute && IsPanelRouteUrl(url))
+            return ch.Url == freshPanelRoute ? ch : ch.With(url: freshPanelRoute, streamFormat: StreamFormat.HLS);
         var authorized = WithPanelToken(url, _prefs.GetString("panel_token", ""));
         return authorized == ch.Url ? ch : ch.With(url: authorized);
     }
@@ -1056,16 +1194,12 @@ public sealed class ChannelRepository
                     if (byName.TryGetValue(k, out var list)) pool.AddRange(list);
                 if (!string.IsNullOrWhiteSpace(channel.TvgId) && byTvg.TryGetValue(channel.TvgId, out var tl))
                     pool.AddRange(tl);
-                foreach (var (pattern, route) in NameRoutes)
-                {
-                    if (!pattern.IsMatch(channel.Name)) continue;
-                    pool.Add(channel.With(url: route));
-                    break;
-                }
+                if (TryGetFreshPanelRoute(channel, out var panelRoute))
+                    pool.Add(channel.With(url: panelRoute, streamFormat: StreamFormat.HLS));
                 // Panel routes first: they carry the channels this household
                 // actually watches. OrderBy is stable in LINQ.
                 var ordered = pool.OrderBy(c =>
-                    c.Url.StartsWith(PanelBase + "/play/", StringComparison.Ordinal) ? 0 : 1);
+                    IsPanelRouteUrl(c.Url) ? 0 : 1);
                 foreach (var cand in ordered)
                 {
                     if (found.Count >= 6) break;
@@ -1483,6 +1617,15 @@ public sealed class ChannelRepository
             if (!favNames.Add(NormalizeName(ch.Name))) continue;
             _favorites.Add(ch.Id);
             added++;
+        }
+        foreach (var ch in snapshot.Where(c =>
+                     PanelNameKey(c.Name, c.TvgName, c.TvgId) != null))
+        {
+            if (_favorites.Contains(ch.Id)) continue;
+            if (!favNames.Add(NormalizeName(ch.Name))) continue;
+            _favorites.Add(ch.Id);
+            added++;
+            found++;
         }
         if (found == 0) return;
         _prefs.PutString("pinned_sports_seeded", "1");
